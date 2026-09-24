@@ -1,3 +1,5 @@
 # Repo documentation. Belongs in the source repo, not the home directory.
 README.md
 LICENSE.md
+SYNC.md
+NOTES-dotfiles-design.md
