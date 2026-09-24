@@ -1,0 +1,91 @@
+#!/bin/bash
+# chezmoi modify_ script for ~/.claude/settings.json.
+# Claude Code rewrites this file live (plugin toggles, effort level, model
+# pin, permission approvals it doesn't already know about). A plain managed
+# file would fight those writes on every apply and lose them on every
+# re-add. This script only overwrites the keys this repo actually owns and
+# passes every other key through unchanged from the live file.
+set -euo pipefail
+
+CURRENT="$(cat)"
+[ -z "$CURRENT" ] && CURRENT='{}'
+
+PERMISSIONS='{
+  "allow": [
+    "Bash(mvn *)",
+    "Bash(mvnd *)",
+    "Bash(./mvnw *)",
+    "Bash(man *)",
+    "Bash(which *)",
+    "Bash(find *)",
+    "Bash(grep *)",
+    "Bash(head *)",
+    "Bash(jq *)",
+    "Bash(ls *)",
+    "Bash(rg *)",
+    "Bash(tail *)",
+    "Bash(wc *)",
+    "Bash(git checkout *)",
+    "Bash(git diff *)",
+    "Bash(git fetch *)",
+    "Bash(git ls-tree *)",
+    "Bash(git show *)",
+    "Bash(git log *)",
+    "Bash(git status *)",
+    "Bash(gh pr diff *)",
+    "Bash(gh pr view *)",
+    "Bash(gh search *)",
+    "Bash(jar tf *)",
+    "Bash(unzip -p *)",
+    "Bash(unzip -l *)",
+    "Bash(just --list)",
+    "Bash(just --dry-run *)",
+    "mcp__claude_ai_Atlassian__atlassianUserInfo",
+    "mcp__claude_ai_Atlassian__fetch",
+    "mcp__claude_ai_Atlassian__get*",
+    "mcp__claude_ai_Atlassian__lookup*",
+    "mcp__claude_ai_Atlassian__search*",
+    "mcp__claude_ai_Glean__*",
+    "mcp__claude_ai_Gmail__get*",
+    "mcp__claude_ai_Gmail__list*",
+    "mcp__claude_ai_Gmail__search*",
+    "mcp__claude_ai_Google_Calendar__get*",
+    "mcp__claude_ai_Google_Calendar__list*",
+    "mcp__claude_ai_Google_Calendar__suggest*",
+    "mcp__claude_ai_Slack__*"
+  ],
+  "deny": [],
+  "ask": []
+}'
+
+HOOKS='{
+  "PreToolUse": [
+    {
+      "matcher": "Read|Edit|Write|Glob|Grep",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "~/.claude/hooks/block-main-repo-in-worktree.sh"
+        }
+      ]
+    }
+  ]
+}'
+
+STATUS_LINE='{"type": "command", "command": "~/.claude/statusline.sh"}'
+ATTRIBUTION='{"commit": "", "pr": ""}'
+
+echo "$CURRENT" | jq \
+  --argjson cleanupPeriodDays 180 \
+  --argjson permissions "$PERMISSIONS" \
+  --argjson hooks "$HOOKS" \
+  --argjson statusLine "$STATUS_LINE" \
+  --argjson attribution "$ATTRIBUTION" \
+  '
+    .cleanupPeriodDays = $cleanupPeriodDays
+    | .env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = "1"
+    | .attribution = $attribution
+    | .permissions = $permissions
+    | .hooks = $hooks
+    | .statusLine = $statusLine
+  '
