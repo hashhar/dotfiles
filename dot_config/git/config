@@ -82,8 +82,6 @@
 [rebase]
 	missingCommitsCheck = warn
 	autoStash = true
-	# Move every branch ref in a stack, not just the one being rebased.
-	updateRefs = true
 [status]
 	submoduleSummary = true
 [alias]
