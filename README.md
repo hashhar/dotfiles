@@ -21,6 +21,7 @@ My dotfiles, managed with [chezmoi](https://chezmoi.io).
 |------|-------------|
 | `dot_claude/` | Claude Code settings, statusline script, and skills |
 | `dot_config/git/` | Git config with per-context identity routing via `includeIf` |
+| `dot_config/private_jj/` | jj config with the work identity scoped to starburstdata repos |
 | `dot_local/bin/` | Personal scripts (branch cleanup, PR comments, transcript extraction, Claude theme sync) |
 | `dot_zshrc` | zsh config: Claude wrapper, tool init (sdkman/jenv/gcloud/fzf/liquidprompt) |
 | `dot_config/tmux/` | tmux config (plugins via TPM) |

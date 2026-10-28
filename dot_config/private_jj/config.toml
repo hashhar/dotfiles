@@ -1,0 +1,15 @@
+#:schema https://docs.jj-vcs.dev/latest/config-schema.json
+
+[user]
+name = "Ashhar Hasan"
+email = "hashhar_dev@outlook.com"
+
+[[--scope]]
+--when.repositories = ["~/code/src/github.com/starburstdata"]
+[--scope.user]
+email = "ashhar.hasan@starburstdata.com"
+
+[ui]
+editor = "nvim"
+merge-editor = "vscode"
+bookmark-list-sort-keys = ["committer-date-"]
