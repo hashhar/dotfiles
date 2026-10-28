@@ -1,9 +1,5 @@
 *.java     diff=java
-*.kt       diff=java
-*.ts       diff=typescript
-*.tsx      diff=typescript
-*.js       diff=javascript
-*.jsx      diff=javascript
+*.kt       diff=kotlin
 *.py       diff=python
 *.go       diff=golang
 *.rs       diff=rust

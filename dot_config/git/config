@@ -1,12 +1,14 @@
+[includeIf "gitdir:~/code/src/github.com/airlift/"]
+	path = identity-personal
 [includeIf "gitdir:~/code/src/github.com/hashhar/"]
-    path = identity-personal
+	path = identity-personal
 [includeIf "gitdir:~/code/src/github.com/trinodb/"]
-    path = identity-starburst
+	path = identity-personal
 [includeIf "gitdir:~/code/src/github.com/starburstdata/"]
-    path = identity-starburst
+	path = identity-starburst
 [user]
 	name = Ashhar Hasan
-	# Require setting user.name and email per-repo
+	# Require setting user.email per-repo outside the dirs above
 	useConfigOnly = true
 	signingkey = 4CD0188E0E5784EF
 [core]
@@ -37,16 +39,13 @@
 	# Distinguish moved code from added/removed code when reviewing refactors.
 	colorMoved = zebra
 	colorMovedWS = allow-indentation-change
-[difftool "vscode"]
-	cmd = code --wait --diff $LOCAL $REMOTE
 [difftool]
 	prompt = false
 # Opt-in structural diff: `git difftool -t difftastic <rev>`. Never set as
 # diff.external - that output cannot be applied as a patch and breaks `add -p`.
 [difftool "difftastic"]
-	cmd = difft "$LOCAL" "$REMOTE"
+	cmd = difft \"$LOCAL\" \"$REMOTE\"
 [fetch]
-	recurseSubmodules = on-demand
 	prune = true
 [pull]
 	ff = only
@@ -65,17 +64,9 @@
 	renameLimit = 0
 	# Show the merge base alongside both sides in conflict markers.
 	conflictStyle = zdiff3
-[mergetool "vscode"]
-	cmd = code --wait --merge $REMOTE $LOCAL $BASE $MERGED
-[rerere]
-	# Record conflict resolutions and replay them. Pays for itself when a stacked
-	# branch is rebased more than once. Replayed resolutions are left unstaged
-	# deliberately, so a wrong one recorded earlier cannot slip through unreviewed.
-	enabled = true
 [pack]
 	threads = 0
 [push]
-	default = simple
 	recurseSubmodules = check
 	# No more `--set-upstream` on the first push of a branch.
 	autoSetupRemote = true
@@ -89,12 +80,10 @@
 	s = status -s
 
 	# Show the diff between the latest commit and the current state
-	d = !"git diff-index --quiet HEAD -- || clear; git --no-pager diff --patch-with-stat"
+	d = diff HEAD --stat --patch
 
-	# Remove the old tag with this name and tag the latest commit with it.
-	retag = "!r() { git tag -d $1 && git push origin :refs/tags/$1 && git tag $1; }; r"
-[gpg]
-	program = gpg
+	# Move the tag with this name to the latest commit, locally and on origin.
+	retag = "!r() { git tag -f \"$1\" && git push -f origin \"$1\"; }; r"
 [log]
 	follow = true
 [branch]
