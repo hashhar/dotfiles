@@ -69,6 +69,26 @@ HOOKS='{
         }
       ]
     }
+  ],
+  "Stop": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "~/.claude/hooks/notify.sh done 2>/dev/null || true"
+        }
+      ]
+    }
+  ],
+  "Notification": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "~/.claude/hooks/notify.sh input 2>/dev/null || true"
+        }
+      ]
+    }
   ]
 }'
 
