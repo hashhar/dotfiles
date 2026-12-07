@@ -19,12 +19,12 @@ My dotfiles, managed with [chezmoi](https://chezmoi.io).
 
 | Path | Description |
 |------|-------------|
-| `dot_claude/` | Claude Code settings, statusline script, and skills |
+| `dot_claude/` | Claude Code config |
 | `dot_claude-personal/` | Second Claude Code config dir. Shares `CLAUDE.md` with `dot_claude/` |
 | `dot_config/git/` | Git config with per-context identity routing via `includeIf` |
 | `dot_config/private_jj/` | jj config with the work identity scoped to starburstdata repos |
-| `dot_local/bin/` | Personal scripts (branch cleanup, PR comments, transcript extraction, Claude theme sync) |
-| `dot_zshrc` | zsh config: Claude wrapper, tool init (sdkman/jenv/gcloud/fzf/liquidprompt) |
+| `dot_local/bin/` | Personal scripts |
+| `dot_zshrc` | zsh config |
 | `dot_config/tmux/` | tmux config (plugins via TPM) |
 | `dot_config/ghostty/` | Ghostty terminal config |
 
