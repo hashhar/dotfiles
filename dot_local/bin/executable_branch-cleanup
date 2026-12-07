@@ -1,476 +1,433 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+"""Sort local git branches by their GitHub PR and by whether their commits are
+pushed. Without --delete it only reports.
 
-# branch-cleanup - classify local branches by PR status, optionally clean up stale ones.
-# Default: report only. Use --delete to actually remove branches.
+Categories:
+  merged     PR merged and GitHub has the branch tip
+  closed     PR closed and GitHub has the branch tip
+  pushed     no PR and all commits are on the upstream branch or the main branch
+  open       PR open
+  unpushed   some commits exist only on this machine
 
-# --- Defaults ---
-OPT_DELETE=false
-OPT_YES=false
-OPT_REMOTE=false
-OPT_WORKTREES=false
-OPT_JSON=false
+A branch named pr-<number> or pr-<number>-<suffix> belongs to that PR. Other
+branches belong to the PR whose head branch has the name of the branch or of
+its upstream branch.
+"""
 
-# --- Color support ---
-use_color() {
-    [[ -z "${NO_COLOR:-}" ]] && [[ -t 1 ]]
-}
+from __future__ import annotations
 
-if use_color; then
-    C_RED='\033[31m' C_GREEN='\033[32m' C_YELLOW='\033[33m'
-    C_CYAN='\033[36m' C_DIM='\033[2m' C_BOLD='\033[1m' C_RESET='\033[0m'
-else
-    C_RED='' C_GREEN='' C_YELLOW='' C_CYAN='' C_DIM='' C_BOLD='' C_RESET=''
-fi
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
-usage() {
-    cat <<'EOF'
-Usage: branch-cleanup [OPTIONS]
-
-Classify local git branches by their GitHub PR status.
-Default: report only - nothing is deleted.
-
-Options:
-  --delete              Actually delete stale/orphan branches (prompts per item)
-  --yes                 Skip deletion prompts (requires --delete)
-  --include-worktrees   Also report on git worktrees (deletability, dirtiness)
-  --remote              Also check remote tracking branches
-  --json                Output as JSON
-  --help                Show this help
-
-Examples:
+EXAMPLES = """examples:
   branch-cleanup                          # Report branch status
-  branch-cleanup --include-worktrees      # Include worktree status
+  branch-cleanup --include-worktrees      # Include worktree branches
   branch-cleanup --json                   # Machine-readable output
-  branch-cleanup --delete                 # Delete stale branches (with prompts)
-  branch-cleanup --delete --yes           # Delete stale branches (no prompts)
-EOF
-}
+  branch-cleanup --delete                 # Delete safe branches (with prompts)
+  branch-cleanup --delete --yes           # Delete safe branches (no prompts)
+"""
 
-# --- Argument parsing ---
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --delete)       OPT_DELETE=true ;;
-        --yes)          OPT_YES=true ;;
-        --remote)       OPT_REMOTE=true ;;
-        --include-worktrees) OPT_WORKTREES=true ;;
-        --json)         OPT_JSON=true ;;
-        --help|-h)      usage; exit 0 ;;
-        *)              echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
-    esac
-    shift
-done
+if not os.environ.get("NO_COLOR") and sys.stdout.isatty():
+    RED, GREEN, CYAN, DIM, BOLD, RESET = "\033[31m", "\033[32m", "\033[36m", "\033[2m", "\033[1m", "\033[0m"
+else:
+    RED = GREEN = CYAN = DIM = BOLD = RESET = ""
 
-if $OPT_YES && ! $OPT_DELETE; then
-    echo "Error: --yes requires --delete" >&2
-    exit 1
-fi
+DELETABLE = {"merged", "closed", "pushed"}
+# When a branch has several PRs, an open PR wins over a merged one and a merged one over a closed one
+PR_RANK = {"OPEN": 0, "MERGED": 1, "CLOSED": 2}
+PRS_BY_HEAD = ("pullRequests(headRefName: ${var}, first: 20, orderBy: {{field: CREATED_AT, direction: DESC}}) "
+               "{{ nodes {{ number state title headRepositoryOwner {{ login }} }} }}")
+BATCH = 50
+# GraphQL requests in flight at once. More would risk GitHub's secondary rate limit.
+WORKERS = 8
 
-# --- Verify prerequisites ---
-if ! git rev-parse --is-inside-work-tree &>/dev/null; then
-    echo "Error: not inside a git repository" >&2
-    exit 1
-fi
 
-if ! command -v gh &>/dev/null; then
-    echo "Error: gh (GitHub CLI) is not installed" >&2
-    exit 1
-fi
+@dataclass
+class Branch:
+    name: str               # origin/<name> for an origin branch
+    remote: bool = False
+    tip: str = ""           # only for local branches
+    upstream: str = ""      # full ref such as refs/remotes/origin/<name>
+    worktree: str = ""      # path of the linked worktree that has the branch checked out
+    locked: bool = False
+    uncommitted: int | None = None  # None when there is no worktree or its directory is missing
+    pr: dict | None = None
+    on_github: bool = False
+    category: str = ""
+    detail: str = ""
 
-# --- Detect main branch ---
-MAIN_BRANCH=""
-for candidate in main master; do
-    if git rev-parse --verify "$candidate" &>/dev/null; then
-        MAIN_BRANCH="$candidate"
-        break
-    fi
-done
-if [[ -z "$MAIN_BRANCH" ]]; then
-    echo "Error: could not find main or master branch" >&2
-    exit 1
-fi
+    @property
+    def head(self) -> str:
+        """The branch name on GitHub."""
+        return self.name.removeprefix("origin/") if self.remote else self.name
 
-CURRENT_BRANCH=$(git branch --show-current 2>/dev/null || echo "")
+    @property
+    def deletable(self) -> bool:
+        if self.remote:
+            return self.category in ("merged", "closed")
+        # A worktree that is locked, has uncommitted changes or whose directory is missing keeps its branch
+        return self.category in DELETABLE and (not self.worktree or (not self.locked and self.uncommitted == 0))
 
-# --- Batch-fetch all PRs for this repo ---
-declare -A PR_MAP_NUM PR_MAP_STATE PR_MAP_TITLE
 
-load_pr_map() {
-    local pr_json
-    pr_json=$(gh pr list --state all --limit 5000 --json headRefName,number,state,title 2>/dev/null || echo "[]")
-    local pr_count
-    pr_count=$(echo "$pr_json" | jq 'length')
-    if [[ "$pr_count" -ge 5000 ]]; then
-        echo "Warning: fetched 5000 PRs (the limit) - some branches may be misclassified. Consider narrowing with gh pr list filters." >&2
-    fi
+def run(*cmd: str, input: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, input=input)
 
-    while IFS=$'\t' read -r head num state title; do
-        [[ -z "$head" ]] && continue
-        # If multiple PRs for same branch, prefer OPEN > MERGED > CLOSED
-        local existing="${PR_MAP_STATE[$head]:-}"
-        if [[ -z "$existing" ]] \
-            || [[ "$state" == "OPEN" ]] \
-            || { [[ "$state" == "MERGED" ]] && [[ "$existing" != "OPEN" ]]; }; then
-            PR_MAP_NUM[$head]="$num"
-            PR_MAP_STATE[$head]="$state"
-            PR_MAP_TITLE[$head]="$title"
-        fi
-    done < <(echo "$pr_json" | jq -r '.[] | [.headRefName, (.number|tostring), .state, .title] | @tsv')
-}
 
-load_pr_map
+def git(*args: str) -> str:
+    """Return git's output. Exits when git fails."""
+    p = run("git", *args)
+    if p.returncode:
+        sys.exit(f"Error: git {' '.join(args)} failed: {p.stderr.strip()}")
+    return p.stdout.rstrip("\n")
 
-# --- Classify a branch ---
-# Sets: CLASS, CLASS_DETAIL
-classify_branch() {
-    local branch="$1"
-    local pr_state="${PR_MAP_STATE[$branch]:-}"
-    local pr_num="${PR_MAP_NUM[$branch]:-}"
-    local pr_title="${PR_MAP_TITLE[$branch]:-}"
 
-    if [[ -n "$pr_state" ]]; then
-        case "$pr_state" in
-            MERGED) CLASS="stale-merged"; CLASS_DETAIL="PR #${pr_num} \"${pr_title}\"" ;;
-            CLOSED) CLASS="stale-closed"; CLASS_DETAIL="PR #${pr_num} \"${pr_title}\"" ;;
-            OPEN)   CLASS="active";       CLASS_DETAIL="PR #${pr_num} \"${pr_title}\" (open)" ;;
-        esac
-        return
-    fi
+def ref_exists(ref: str) -> bool:
+    return run("git", "rev-parse", "--verify", "-q", ref).returncode == 0
 
-    # No PR found - check if ahead of main
-    local ahead
-    ahead=$(git rev-list --count "${MAIN_BRANCH}..${branch}" 2>/dev/null || echo "0")
-    local has_remote
-    has_remote=$(git config --get "branch.${branch}.remote" 2>/dev/null || echo "")
 
-    if [[ "$ahead" -gt 0 && -z "$has_remote" ]]; then
-        CLASS="unpushed"
-        CLASS_DETAIL="${ahead} commits ahead of ${MAIN_BRANCH}, no remote"
-    elif [[ "$ahead" -gt 0 ]]; then
-        CLASS="orphan"
-        CLASS_DETAIL="${ahead} commits ahead of ${MAIN_BRANCH}"
-    else
-        CLASS="orphan"
-        CLASS_DETAIL="even with ${MAIN_BRANCH}"
-    fi
-}
+def count(rev_range: str) -> int:
+    return int(git("rev-list", "--count", rev_range))
 
-# --- Collect worktree branch names first (needed to annotate local branches) ---
-declare -A WORKTREE_BRANCH_PATH  # branch -> worktree path
 
-collect_worktree_branches() {
-    local wt_path="" wt_branch=""
-    local main_wt
-    main_wt=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
+def home_path(path: str) -> str:
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path.startswith(home + "/") else path
 
-    while IFS= read -r line; do
-        if [[ "$line" == "worktree "* ]]; then
-            if [[ -n "$wt_path" && "$wt_path" != "$main_wt" && -n "$wt_branch" ]]; then
-                WORKTREE_BRANCH_PATH[$wt_branch]="$wt_path"
-            fi
-            wt_path="${line#worktree }"
-            wt_branch=""
-        elif [[ "$line" == "branch "* ]]; then
-            wt_branch="${line#branch refs/heads/}"
-        fi
-    done < <(git worktree list --porcelain; echo "")
 
-    if [[ -n "$wt_path" && "$wt_path" != "$main_wt" && -n "$wt_branch" ]]; then
-        WORKTREE_BRANCH_PATH[$wt_branch]="$wt_path"
-    fi
-}
+# ---------------------------------------------------------------------------
+# Local state
 
-collect_worktree_branches
 
-# --- Collect local branches (excluding worktree branches) ---
-declare -a BRANCHES_stale_merged=() BRANCHES_stale_closed=() BRANCHES_active=()
-declare -a BRANCHES_orphan=() BRANCHES_unpushed=()
-declare -A BRANCH_DETAIL
-MAX_BRANCH_WIDTH=0
+def read_worktrees() -> tuple[set[str], dict[str, tuple[str, bool]]]:
+    """Return the branches checked out in the main or the current worktree and
+    (path, locked) of each branch checked out in another linked worktree.
 
-collect_local_branches() {
-    while IFS= read -r branch; do
-        [[ -z "$branch" ]] && continue
-        [[ "$branch" == "$MAIN_BRANCH" ]] && continue
-        [[ "$branch" == "$CURRENT_BRANCH" ]] && continue
-
-        # Skip branches checked out in worktrees - they appear in the worktree section
-        if [[ -n "${WORKTREE_BRANCH_PATH[$branch]:-}" ]]; then
+    git refuses to delete a checked-out branch and git worktree remove refuses
+    the main worktree. worktree list --porcelain prints a block per worktree
+    with the main worktree first:
+      worktree /path/to/checkout
+      HEAD <hash>
+      branch refs/heads/<name>      or "detached" in place of this line
+      locked [<reason>]             only for a locked worktree
+    """
+    top = git("rev-parse", "--show-toplevel")
+    checked_out, linked = set(), {}
+    for n, block in enumerate(git("worktree", "list", "--porcelain").split("\n\n")):
+        fields = {k: v for k, _, v in (line.partition(" ") for line in block.splitlines())}
+        branch = fields.get("branch", "").removeprefix("refs/heads/")
+        if not branch:
             continue
-        fi
+        if n == 0 or fields["worktree"] == top:
+            checked_out.add(branch)
+        else:
+            linked[branch] = (fields["worktree"], "locked" in fields)
+    return checked_out, linked
 
-        classify_branch "$branch"
-        BRANCH_DETAIL[$branch]="$CLASS_DETAIL"
-        [[ ${#branch} -gt $MAX_BRANCH_WIDTH ]] && MAX_BRANCH_WIDTH=${#branch}
 
-        case "$CLASS" in
-            stale-merged) BRANCHES_stale_merged+=("$branch") ;;
-            stale-closed) BRANCHES_stale_closed+=("$branch") ;;
-            active)       BRANCHES_active+=("$branch") ;;
-            orphan)       BRANCHES_orphan+=("$branch") ;;
-            unpushed)     BRANCHES_unpushed+=("$branch") ;;
-        esac
-    done < <(git for-each-ref --format='%(refname:short)' refs/heads/)
-}
+# ---------------------------------------------------------------------------
+# GitHub
 
-collect_local_branches
 
-# --- Worktree detail collection (only with --include-worktrees) ---
-declare -a WORKTREE_BRANCHES=()
-declare -A WT_CLASS WT_DETAIL WT_DIRTY WT_DELETABLE
+def lookup_prs(branches: list[Branch], repo: str, owners: set[str], main: str) -> None:
+    """Set the PR of each branch and, for local branches, whether GitHub has the branch tip.
 
-collect_worktree_details() {
-    for branch in "${!WORKTREE_BRANCH_PATH[@]}"; do
-        local path="${WORKTREE_BRANCH_PATH[$branch]}"
-        local dirty_info="" deletable="yes"
+    A PR counts only when its head is in repo or in a fork owned by one of owners.
+    """
+    batches = [branches[start:start + BATCH] for start in range(0, len(branches), BATCH)]
+    with ThreadPoolExecutor(WORKERS) as ex:
+        # list() waits for every batch and raises the first batch's error, including its sys.exit
+        list(ex.map(lambda batch: lookup_batch(batch, repo, owners, main), batches))
 
-        local status_output
-        status_output=$(git -C "$path" status --porcelain 2>/dev/null || true)
-        if [[ -n "$status_output" ]]; then
-            local dirty_count=0 untracked_count=0
-            while IFS= read -r _line; do
-                dirty_count=$((dirty_count + 1))
-                [[ "$_line" == "??"* ]] && untracked_count=$((untracked_count + 1))
-            done <<< "$status_output"
-            dirty_info="${dirty_count} changes"
-            if [[ "$untracked_count" -gt 0 ]]; then
-                dirty_info="${dirty_info} (${untracked_count} untracked)"
-            fi
-            deletable="no"
-        fi
 
-        classify_branch "$branch"
+def lookup_batch(batch: list[Branch], repo: str, owners: set[str], main: str) -> None:
+    """Look up a batch of branches in one GraphQL request. Each batch sets only its own branches."""
+    owner, _, name = repo.partition("/")
+    variables, types, fields = {"owner": owner, "name": name}, {"owner": "String!", "name": "String!"}, []
+    heads = []
+    for i, b in enumerate(batch):
+        # Only local branches use the pr-<number> name. An origin branch is always a PR head.
+        m = None if b.remote else re.fullmatch(r"pr-(\d+)(-.*)?", b.name)
+        names = []
+        if m:
+            fields.append(f"p{i}: pullRequest(number: {m[1]}) {{ number state title }}")
+        else:
+            names.append(b.head)
+            # A local branch can track a remote branch with another name
+            upstream_name = re.sub(r"^refs/remotes/[^/]+/", "", b.upstream)
+            if b.upstream.startswith("refs/remotes/") and upstream_name not in (b.name, main):
+                names.append(upstream_name)
+        for j, head in enumerate(names):
+            var = f"h{i}_{j}"
+            variables[var], types[var] = head, "String!"
+            fields.append(f"{var}: " + PRS_BY_HEAD.format(var=var))
+        heads.append(len(names))
+        if b.tip:
+            variables[f"o{i}"], types[f"o{i}"] = b.tip, "GitObjectID!"
+            fields.append(f"o{i}: object(oid: $o{i}) {{ oid }}")
 
-        if [[ "$CLASS" == "active" || "$CLASS" == "unpushed" ]]; then
-            deletable="no"
-        fi
+    decls = ", ".join(f"${k}: {t}" for k, t in types.items())
+    query = f"query({decls}) {{ repository(owner: $owner, name: $name) {{ {' '.join(fields)} }} }}"
+    p = run("gh", "api", "graphql", "--input", "-", input=json.dumps({"query": query, "variables": variables}))
+    try:
+        data = json.loads(p.stdout or "{}")
+    except ValueError:
+        data = {}
+    result = (data.get("data") or {}).get("repository")
+    # A pr-<number> branch with no such PR returns a NOT_FOUND error next to the data
+    if not result or any(e.get("type") != "NOT_FOUND" for e in data.get("errors", [])):
+        sys.exit(f"Error: PR lookup on GitHub failed\n{p.stderr.strip() or json.dumps(data.get('errors'))}")
 
-        [[ ${#branch} -gt $MAX_BRANCH_WIDTH ]] && MAX_BRANCH_WIDTH=${#branch}
-        WORKTREE_BRANCHES+=("$branch")
-        WT_CLASS[$branch]="$CLASS"
-        WT_DETAIL[$branch]="$CLASS_DETAIL"
-        WT_DIRTY[$branch]="$dirty_info"
-        WT_DELETABLE[$branch]="$deletable"
-    done
-}
+    for i, b in enumerate(batch):
+        prs = [pr for j in range(heads[i]) for pr in result[f"h{i}_{j}"]["nodes"]
+               if (pr["headRepositoryOwner"] or {}).get("login") in owners]
+        b.pr = min(prs, key=lambda pr: PR_RANK[pr["state"]], default=None) or result.get(f"p{i}")
+        b.on_github = bool(result.get(f"o{i}"))
 
-if $OPT_WORKTREES; then
-    collect_worktree_details
-fi
 
-# --- Remote branch collection ---
-declare -a REMOTE_stale_merged=() REMOTE_stale_closed=() REMOTE_active=()
-declare -a REMOTE_orphan=()
-declare -A REMOTE_DETAIL
+# ---------------------------------------------------------------------------
+# Classification
 
-collect_remote_branches() {
-    while IFS= read -r ref; do
-        [[ -z "$ref" ]] && continue
-        local branch="${ref#origin/}"
-        [[ "$branch" == "HEAD" ]] && continue
-        [[ "$branch" == "$MAIN_BRANCH" ]] && continue
 
-        classify_branch "$branch"
-        REMOTE_DETAIL[$ref]="$CLASS_DETAIL"
-        [[ ${#ref} -gt $MAX_BRANCH_WIDTH ]] && MAX_BRANCH_WIDTH=${#ref}
+def classify(b: Branch, main: str) -> tuple[str, str]:
+    """Return the category and detail of a branch."""
+    if b.pr:
+        detail, state = f"#{b.pr['number']} \"{b.pr['title']}\"", b.pr["state"].lower()
+        if state == "open" or b.remote or b.on_github:
+            return state, detail
+        return "unpushed", f"{detail} {state}, branch tip not on GitHub"
+    if b.remote:
+        return "nopr", "no PR"
 
-        case "$CLASS" in
-            stale-merged) REMOTE_stale_merged+=("$ref") ;;
-            stale-closed) REMOTE_stale_closed+=("$ref") ;;
-            active)       REMOTE_active+=("$ref") ;;
-            orphan|unpushed) REMOTE_orphan+=("$ref") ;;
-        esac
-    done < <(git branch -r --format='%(refname:short)' 2>/dev/null)
-}
+    ahead = count(f"{main}..{b.name}")
+    upstream = b.upstream.removeprefix("refs/remotes/")
+    if ahead == 0:
+        return "pushed", f"no PR, no commits beyond {main}"
+    if not b.upstream.startswith("refs/remotes/"):
+        return "unpushed", f"no PR, {ahead} commit(s) beyond {main}, no upstream"
+    if upstream.partition("/")[2] == main:
+        return "unpushed", f"no PR, {ahead} commit(s) beyond {main}, upstream is {upstream}"
+    if not ref_exists(b.upstream):
+        return "unpushed", f"no PR, {ahead} commit(s) beyond {main}, upstream {upstream} is gone"
+    unpushed = count(f"{b.upstream}..{b.name}")
+    if unpushed:
+        return "unpushed", f"no PR, {unpushed} commit(s) not on {upstream}"
+    # The remote-tracking ref outlives the GitHub branch until a fetch --prune
+    if not b.on_github:
+        return "unpushed", "no PR, branch tip not on GitHub"
+    return "pushed", f"no PR, all commits on {upstream}"
 
-if $OPT_REMOTE; then
-    collect_remote_branches
-fi
 
-# --- JSON output ---
-output_json() {
-    {
-        for category in stale-merged stale-closed active orphan unpushed; do
-            local -n arr="BRANCHES_${category//-/_}"
-            for branch in "${arr[@]+"${arr[@]}"}"; do
-                jq -n --arg name "$branch" --arg category "$category" \
-                    --arg detail "${BRANCH_DETAIL[$branch]}" \
-                    '{_t:"local", name:$name, category:$category, detail:$detail}'
-            done
-        done
+# ---------------------------------------------------------------------------
+# Output
 
-        for branch in "${WORKTREE_BRANCHES[@]+"${WORKTREE_BRANCHES[@]}"}"; do
-            local del_bool="false"
-            [[ "${WT_DELETABLE[$branch]}" == "yes" ]] && del_bool="true"
-            jq -n --arg path "${WORKTREE_BRANCH_PATH[$branch]}" --arg branch "$branch" \
-                --arg category "${WT_CLASS[$branch]}" --arg detail "${WT_DETAIL[$branch]}" \
-                --arg dirty "${WT_DIRTY[$branch]}" --argjson deletable "$del_bool" \
-                '{_t:"wt", path:$path, branch:$branch, category:$category, detail:$detail, dirty:$dirty, deletable:$deletable}'
-        done
 
-        for category in stale-merged stale-closed active orphan; do
-            local -n rarr="REMOTE_${category//-/_}"
-            for ref in "${rarr[@]+"${rarr[@]}"}"; do
-                jq -n --arg name "$ref" --arg category "$category" \
-                    --arg detail "${REMOTE_DETAIL[$ref]}" \
-                    '{_t:"remote", name:$name, category:$category, detail:$detail}'
-            done
-        done
-    } | jq -s '{
-        local_branches:  [.[] | select(._t=="local")  | del(._t)],
-        worktrees:       [.[] | select(._t=="wt")     | del(._t)],
-        remote_branches: [.[] | select(._t=="remote") | del(._t)]
-    }'
-}
+def print_json(branches: list[Branch], skipped: list[str]) -> None:
+    print(json.dumps({
+        "local_branches": [{"name": b.name, "category": b.category, "detail": b.detail, "deletable": b.deletable,
+                            "worktree": b.worktree or None, "uncommitted": b.uncommitted}
+                           for b in branches if not b.remote],
+        "remote_branches": [{"name": b.name, "category": b.category, "detail": b.detail}
+                            for b in branches if b.remote],
+        "skipped": skipped,
+    }, indent=2, ensure_ascii=False))
 
-# --- Human-readable output ---
 
-print_section() {
-    local header="$1" color="$2" detail_map="$3"
-    shift 3
-    local -a items=("$@")
-    [[ ${#items[@]} -eq 0 ]] && return
+def worktree_note(b: Branch) -> str:
+    if b.locked:
+        note = "locked"
+    elif not os.path.isdir(b.worktree):
+        note = "directory missing, run git worktree prune"
+    elif b.uncommitted:
+        note = f"{b.uncommitted} uncommitted file(s)"
+    else:
+        return ""
+    if b.category in DELETABLE:
+        note += ", kept"
+    return f" {RED}{note}{RESET}"
 
-    echo -e "\n${color}${C_BOLD}${header}${C_RESET}"
-    for item in "${items[@]}"; do
-        local -n _detail_ref="$detail_map"
-        local detail="${_detail_ref[$item]:-}"
-        printf "  %-${COL_WIDTH}s" "$item"
-        if [[ -n "$detail" ]]; then
-            echo -e "  ${C_DIM}${detail}${C_RESET}"
-        else
-            echo
-        fi
-    done
-}
 
-print_worktrees() {
-    [[ ${#WORKTREE_BRANCHES[@]} -eq 0 ]] && return
+def print_report(branches: list[Branch], deleting: bool, repo: str, main: str,
+                 skipped: list[str], skipped_worktrees: int) -> None:
+    local = [b for b in branches if not b.remote]
+    print(f"{BOLD}branch-cleanup{RESET} - {len(local)} branch(es) in {repo} compared with {main}")
+    for name in skipped:
+        print(f"{DIM}Skipped {name}: checked out.{RESET}")
+    if skipped_worktrees:
+        print(f"{DIM}Skipped {skipped_worktrees} branch(es) checked out in other worktrees. "
+              f"Use --include-worktrees to include them.{RESET}")
 
-    echo -e "\n${C_CYAN}${C_BOLD}WORKTREES${C_RESET}"
-    for branch in "${WORKTREE_BRANCHES[@]}"; do
-        printf "  %-${COL_WIDTH}s" "$branch"
+    sections = [
+        (False, "merged", "MERGED", GREEN, "PR merged and GitHub has the branch tip. --delete deletes them."),
+        (False, "closed", "CLOSED", GREEN, "PR closed and GitHub has the branch tip. --delete deletes them."),
+        (False, "pushed", "NO PR, PUSHED", GREEN, f"All commits are on the upstream branch or {main}. --delete deletes them."),
+        (False, "open", "OPEN PR", CYAN, "Kept."),
+        (False, "unpushed", "NOT PUSHED", RED, "Some commits exist only on this machine. Kept."),
+        (True, "merged", "MERGED (origin)", GREEN, "PR merged. --delete deletes them from origin."),
+        (True, "closed", "CLOSED (origin)", GREEN, "PR closed. --delete deletes them from origin."),
+        (True, "open", "OPEN PR (origin)", CYAN, "Kept."),
+        (True, "nopr", "NO PR (origin)", CYAN, "Kept."),
+    ]
+    width = max((len(b.name) for b in branches), default=0)
+    for remote, category, header, color, blurb in sections:
+        items = [b for b in branches if b.remote == remote and b.category == category]
+        if not items:
+            continue
+        print(f"\n{color}{BOLD}{header}{RESET}  {DIM}{blurb}{RESET}")
+        for b in items:
+            print(f"  {b.name:<{width}}  {DIM}{b.detail}{RESET}")
+            if b.worktree:
+                print(f"  {'':<{width}}  {DIM}worktree {home_path(b.worktree)}{RESET}{worktree_note(b)}")
 
-        local tag="${WT_CLASS[$branch]}"
-        if [[ "${WT_DELETABLE[$branch]}" == "yes" ]]; then
-            tag="${tag}, deletable"
-        fi
+    deletable = sum(b.deletable for b in branches)
+    if not deleting and deletable:
+        print(f"\n{DIM}{deletable} branch(es) can be deleted. Run with --delete to delete them.{RESET}")
 
-        local extra=""
-        if [[ -n "${WT_DIRTY[$branch]}" ]]; then
-            extra=" ${C_RED}${WT_DIRTY[$branch]}${C_RESET}"
-        fi
 
-        echo -e "  [${tag}]${extra}  ${C_DIM}${WORKTREE_BRANCH_PATH[$branch]}${C_RESET}"
-    done
-}
+# ---------------------------------------------------------------------------
+# Deletion
 
-output_human() {
-    COL_WIDTH=$MAX_BRANCH_WIDTH
-    local total=$(( ${#BRANCHES_stale_merged[@]} + ${#BRANCHES_stale_closed[@]} + ${#BRANCHES_active[@]} + ${#BRANCHES_orphan[@]} + ${#BRANCHES_unpushed[@]} ))
-    echo -e "${C_BOLD}branch-cleanup${C_RESET} - ${total} local branches (on ${MAIN_BRANCH})"
 
-    print_section "STALE (merged)" "$C_GREEN" BRANCH_DETAIL "${BRANCHES_stale_merged[@]+"${BRANCHES_stale_merged[@]}"}"
-    print_section "STALE (closed)" "$C_GREEN" BRANCH_DETAIL "${BRANCHES_stale_closed[@]+"${BRANCHES_stale_closed[@]}"}"
-    print_section "ACTIVE" "$C_CYAN" BRANCH_DETAIL "${BRANCHES_active[@]+"${BRANCHES_active[@]}"}"
-    print_section "ORPHAN" "$C_YELLOW" BRANCH_DETAIL "${BRANCHES_orphan[@]+"${BRANCHES_orphan[@]}"}"
-    print_section "UNPUSHED WORK" "$C_RED" BRANCH_DETAIL "${BRANCHES_unpushed[@]+"${BRANCHES_unpushed[@]}"}"
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip().lower()
+    except EOFError:
+        return ""
 
-    if $OPT_WORKTREES; then
-        print_worktrees
-    fi
 
-    if $OPT_REMOTE; then
-        print_section "STALE (merged) (remote)" "$C_GREEN" REMOTE_DETAIL "${REMOTE_stale_merged[@]+"${REMOTE_stale_merged[@]}"}"
-        print_section "STALE (closed) (remote)" "$C_GREEN" REMOTE_DETAIL "${REMOTE_stale_closed[@]+"${REMOTE_stale_closed[@]}"}"
-        print_section "ACTIVE (remote)" "$C_CYAN" REMOTE_DETAIL "${REMOTE_active[@]+"${REMOTE_active[@]}"}"
-        print_section "ORPHAN (remote)" "$C_YELLOW" REMOTE_DETAIL "${REMOTE_orphan[@]+"${REMOTE_orphan[@]}"}"
-    fi
+def label(b: Branch) -> str:
+    return f"{b.name} and its worktree {home_path(b.worktree)}" if b.worktree else b.name
 
-    if ! $OPT_DELETE; then
-        local deletable=$(( ${#BRANCHES_stale_merged[@]} + ${#BRANCHES_stale_closed[@]} + ${#BRANCHES_orphan[@]} ))
-        if [[ $deletable -gt 0 ]]; then
-            echo -e "\n${C_DIM}${deletable} branches could be deleted. Run with --delete to clean up.${C_RESET}"
-        fi
-    fi
-}
 
-# --- Deletion ---
-confirm_delete() {
-    local item="$1" detail="$2"
-    if $OPT_YES; then
-        return 0
-    fi
-    echo -n "Delete ${item}? (${detail}) [y/N] "
-    read -r answer
-    [[ "$answer" =~ ^[Yy]$ ]]
-}
+def delete(b: Branch) -> bool:
+    if b.remote:
+        p = run("git", "push", "origin", "--delete", b.head)
+        if p.returncode == 0:
+            print(f"Deleted {b.name}")
+        else:
+            print(f"{RED}Could not delete {b.name}:{RESET} {p.stderr.strip()}", file=sys.stderr)
+        return p.returncode == 0
+    if b.worktree:
+        p = run("git", "worktree", "remove", b.worktree)
+        if p.returncode:
+            print(f"{RED}Could not remove worktree {home_path(b.worktree)}:{RESET} {p.stderr.strip()}", file=sys.stderr)
+            return False
+        print(f"Removed worktree {home_path(b.worktree)}")
+    # -D is safe here because the category proves every commit exists elsewhere
+    p = run("git", "branch", "-D", b.name)
+    if p.returncode:
+        print(f"{RED}Could not delete {b.name}:{RESET} {p.stderr.strip()}", file=sys.stderr)
+        return False
+    print(p.stdout.strip())
+    return True
 
-do_delete() {
-    local deleted=0
 
-    # Delete stale local branches (PR is merged/closed, safe to force-delete)
-    for branch in \
-        "${BRANCHES_stale_merged[@]+"${BRANCHES_stale_merged[@]}"}" \
-        "${BRANCHES_stale_closed[@]+"${BRANCHES_stale_closed[@]}"}"; do
-        [[ -z "$branch" ]] && continue
-        if confirm_delete "$branch" "${BRANCH_DETAIL[$branch]}"; then
-            if git branch -D "$branch" 2>/dev/null; then
-                deleted=$((deleted + 1))
-            fi
-        fi
-    done
+def delete_all(branches: list[Branch], yes: bool) -> None:
+    """Ask once per local category: y deletes all, e asks for each branch and
+    anything else skips the category. Origin holds other people's branches so
+    each origin branch gets its own prompt."""
+    groups = [
+        (False, "merged", "merged branch(es)"),
+        (False, "closed", "closed branch(es)"),
+        (False, "pushed", "pushed branch(es) without a PR"),
+        (True, "merged", "merged branch(es) from origin"),
+        (True, "closed", "closed branch(es) from origin"),
+    ]
+    deleted = failed = 0
+    print()
+    for remote, category, noun in groups:
+        items = [b for b in branches if b.remote == remote and b.category == category and b.deletable]
+        if not items:
+            continue
+        each = remote and not yes
+        if not yes and not remote:
+            answer = ask(f"Delete {len(items)} {noun}? [y/N/e(ach)] ")
+            if answer in ("e", "each"):
+                each = True
+            elif answer not in ("y", "yes"):
+                continue
+        for b in items:
+            if each and ask(f"  Delete {label(b)}? {b.detail} [y/N] ") not in ("y", "yes"):
+                continue
+            if delete(b):
+                deleted += 1
+            else:
+                failed += 1
+    print(f"{deleted} deleted, {failed} failed.")
 
-    # Delete orphan local branches (no PR found, use -d to protect unmerged work)
-    for branch in "${BRANCHES_orphan[@]+"${BRANCHES_orphan[@]}"}"; do
-        [[ -z "$branch" ]] && continue
-        if confirm_delete "$branch" "${BRANCH_DETAIL[$branch]}"; then
-            if ! git branch -d "$branch" 2>/dev/null; then
-                echo "Skipped ${branch}: has unmerged changes (use git branch -D to force)" >&2
-            else
-                deleted=$((deleted + 1))
-            fi
-        fi
-    done
 
-    # Delete deletable worktrees (clean + stale/orphan)
-    if $OPT_WORKTREES; then
-        for branch in "${WORKTREE_BRANCHES[@]+"${WORKTREE_BRANCHES[@]}"}"; do
-            [[ "${WT_DELETABLE[$branch]}" != "yes" ]] && continue
-            local path="${WORKTREE_BRANCH_PATH[$branch]}"
-            if confirm_delete "worktree ${branch} at ${path}" "${WT_CLASS[$branch]}"; then
-                if git worktree remove "$path" 2>/dev/null; then
-                    git branch -D "$branch" 2>/dev/null || true
-                    deleted=$((deleted + 1))
-                fi
-            fi
-        done
-    fi
+# ---------------------------------------------------------------------------
+# Main
 
-    # Delete stale remote branches
-    if $OPT_REMOTE; then
-        for ref in \
-            "${REMOTE_stale_merged[@]+"${REMOTE_stale_merged[@]}"}" \
-            "${REMOTE_stale_closed[@]+"${REMOTE_stale_closed[@]}"}"; do
-            [[ -z "$ref" ]] && continue
-            local remote_branch="${ref#origin/}"
-            if confirm_delete "remote ${ref}" "${REMOTE_DETAIL[$ref]}"; then
-                if git push origin --delete "$remote_branch" 2>/dev/null; then
-                    deleted=$((deleted + 1))
-                fi
-            fi
-        done
-    fi
 
-    echo "${deleted} items deleted."
-}
+def main() -> None:
+    # Keeps stdout and stderr lines in order when piped
+    sys.stdout.reconfigure(line_buffering=True)
+    parser = argparse.ArgumentParser(prog="branch-cleanup", description=__doc__, epilog=EXAMPLES,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--delete", action="store_true",
+                        help="delete merged, closed and pushed branches (asks per category)")
+    parser.add_argument("--yes", action="store_true", help="don't ask before deleting (requires --delete)")
+    parser.add_argument("--include-worktrees", action="store_true",
+                        help="include branches checked out in other worktrees and remove the worktree along with the branch")
+    parser.add_argument("--remote", action="store_true", help="include origin branches and delete merged or closed ones")
+    parser.add_argument("--json", action="store_true", help="output as JSON")
+    args = parser.parse_args()
+    if args.yes and not args.delete:
+        parser.error("--yes requires --delete")
 
-# --- Main ---
-if $OPT_JSON; then
-    output_json
-else
-    output_human
-    if $OPT_DELETE; then
-        do_delete
-    fi
-fi
+    if run("git", "rev-parse", "--is-inside-work-tree").returncode:
+        sys.exit("Error: not inside a git repository")
+    main_branch = next((c for c in ("main", "master") if ref_exists(f"refs/heads/{c}")), None)
+    if not main_branch:
+        sys.exit("Error: could not find main or master branch")
+    p = run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+    if p.returncode:
+        sys.exit(f"{p.stderr.strip()}\nError: gh could not find the GitHub repository of this checkout")
+    repo = p.stdout.strip()
+    # Local branches push to origin, which can be a fork of repo
+    m = re.search(r"github\.com[:/]([^/]+)/", run("git", "remote", "get-url", "origin").stdout)
+    owners = {repo.partition("/")[0]} | ({m[1]} if m else set())
+
+    checked_out, linked = read_worktrees()
+    branches, skipped, skipped_worktrees = [], [], 0
+    for line in git("for-each-ref", "--format=%(refname:lstrip=2)%09%(objectname)%09%(upstream)", "refs/heads/").splitlines():
+        name, tip, upstream = line.split("\t")
+        if name == main_branch:
+            continue
+        if name in checked_out:
+            skipped.append(name)
+            continue
+        if name in linked and not args.include_worktrees:
+            skipped_worktrees += 1
+            continue
+        b = Branch(name, tip=tip, upstream=upstream)
+        if name in linked:
+            b.worktree, b.locked = linked[name]
+            if os.path.isdir(b.worktree):
+                b.uncommitted = len(git("-C", b.worktree, "status", "--porcelain").splitlines())
+        branches.append(b)
+    if args.remote:
+        for name in git("for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/origin/").splitlines():
+            if name not in ("HEAD", main_branch):
+                branches.append(Branch(f"origin/{name}", remote=True))
+
+    lookup_prs(branches, repo, owners, main_branch)
+    for b in branches:
+        b.category, b.detail = classify(b, main_branch)
+
+    if args.json:
+        print_json(branches, skipped)
+        return
+    print_report(branches, args.delete, repo, main_branch, skipped, skipped_worktrees)
+    if args.delete:
+        delete_all(branches, args.yes)
+
+
+if __name__ == "__main__":
+    main()
