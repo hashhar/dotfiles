@@ -40,11 +40,7 @@ PERMISSIONS='{
     "Bash(unzip -l *)",
     "Bash(just --list)",
     "Bash(just --dry-run *)",
-    "mcp__claude_ai_Atlassian__atlassianUserInfo",
-    "mcp__claude_ai_Atlassian__fetch",
-    "mcp__claude_ai_Atlassian__get*",
-    "mcp__claude_ai_Atlassian__lookup*",
-    "mcp__claude_ai_Atlassian__search*",
+    "mcp__claude_ai_Atlassian__*",
     "mcp__claude_ai_Glean__*",
     "mcp__claude_ai_Gmail__get*",
     "mcp__claude_ai_Gmail__list*",
@@ -52,7 +48,8 @@ PERMISSIONS='{
     "mcp__claude_ai_Google_Calendar__get*",
     "mcp__claude_ai_Google_Calendar__list*",
     "mcp__claude_ai_Google_Calendar__suggest*",
-    "mcp__claude_ai_Slack__*"
+    "mcp__claude_ai_Slack__*",
+    "mcp__kata__*"
   ],
   "deny": [],
   "ask": []
