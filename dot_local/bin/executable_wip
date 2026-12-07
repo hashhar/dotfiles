@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Picker over unfinished work, one row per branch.
+
+A branch gets a row when its worktree has uncommitted changes or a rebase or
+merge in progress, when it has stashes or unpushed commits, or when you have
+an open pull request from it. Repos come from ~/code/src and ~/.dotfiles. An
+open pull request without a local branch gets a row too. branch-cleanup deletes
+finished branches.
+
+Usage:
+  wip                                     open the picker (prefix+a in tmux)
+  wip list                                print the rows
+  wip preview|go|resume DIR BRANCH CHECKED_OUT PR_URL
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+HOME = Path.home()
+REPO_GLOBS = ["code/src/github.com/*/*", "code/src/*/*", ".dotfiles"]
+# The command for each config. They are zshrc functions and aliases.
+CLAUDE_CONFIGS = {"claude": HOME / ".claude", "claude-personal": HOME / ".claude-personal",
+                  "claude-litellm": HOME / ".claude-litellm"}
+# Maps a file in a worktree's git dir to the operation it marks. git keeps the file
+# while the operation is stopped halfway.
+OPERATION_BY_FILE = {"rebase-merge": "rebase", "rebase-apply": "rebase", "MERGE_HEAD": "merge",
+                     "CHERRY_PICK_HEAD": "cherry-pick", "REVERT_HEAD": "revert", "BISECT_LOG": "bisect"}
+YELLOW, DIM, RESET = "\033[33m", "\033[2m", "\033[0m"
+
+PR_QUERY = """{
+  search(query: "is:pr is:open author:@me archived:false", type: ISSUE, first: 100) {
+    nodes { ... on PullRequest {
+      number title url isDraft updatedAt headRefName reviewDecision mergeable
+      repository { nameWithOwner }
+      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+    } }
+  }
+}"""
+
+
+def git(cwd: str, *args: str) -> str:
+    """Return git's output, or "" when git fails."""
+    p = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True)
+    return p.stdout.rstrip() if p.returncode == 0 else ""
+
+
+def branch_exists(main: str, branch: str) -> bool:
+    return bool(branch) and bool(git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"))
+
+
+def branch_of_stash(stash_subject: str) -> str | None:
+    m = re.match(r"(?:WIP on|On) (.+?): ", stash_subject)
+    return m.group(1) if m else None
+
+
+def short_home(path: str) -> str:
+    return path.replace(str(HOME), "~", 1)
+
+
+def format_age(ts: float) -> str:
+    d = max(0, time.time() - ts)
+    for unit, secs in (("d", 86400), ("h", 3600), ("m", 60)):
+        if d >= secs:
+            return f"{int(d // secs)}{unit}"
+    return "<1m"
+
+
+# ---------------------------------------------------------------------------
+# Local state
+
+
+def find_main_checkouts() -> list[str]:
+    """Return the main checkout of each repo under REPO_GLOBS."""
+    dirs = sorted(str(p) for g in REPO_GLOBS for p in HOME.glob(g) if p.is_dir())
+    with ThreadPoolExecutor(16) as ex:
+        commons = ex.map(lambda d: git(d, "rev-parse", "--path-format=absolute", "--git-common-dir"), dirs)
+    # Submodules keep their git dir under .git/modules so they don't end in /.git.
+    return sorted({c.removesuffix("/.git") for c in commons if c.endswith("/.git")})
+
+
+def scan_worktree(path: str) -> dict:
+    # A linked worktree has its own git dir under the main checkout's .git/worktrees.
+    gitdir = git(path, "rev-parse", "--absolute-git-dir")
+    ops = sorted({op for f, op in OPERATION_BY_FILE.items() if gitdir and os.path.exists(os.path.join(gitdir, f))})
+    # status --porcelain prints a line per changed or untracked file.
+    return {"path": path, "dirty": len(git(path, "status", "--porcelain").splitlines()), "ops": ops}
+
+
+def scan_repo(main: str) -> dict:
+    # The owner/name of the upstream and origin remotes on GitHub, upstream first. The regex
+    # takes them from both git@github.com:owner/name.git and https://github.com/owner/name.
+    remotes = git(main, "remote").split()
+    slugs = []
+    for remote in ("upstream", "origin"):
+        m = remote in remotes and re.search(r"github\.com[:/]([^/]+/[^/\s]+?)(?:\.git)?/?$",
+                                            git(main, "remote", "get-url", remote))
+        if m:
+            slugs.append(m.group(1))
+    repo = {"main": main, "slugs": slugs, "name": slugs[0] if slugs else short_home(main),
+            "branches": [], "detached": []}
+
+    # worktree list --porcelain prints a block per worktree with a blank line between blocks:
+    #   worktree /path/to/checkout
+    #   HEAD <hash>
+    #   branch refs/heads/<name>      or "detached" in place of this line
+    # The loop skips a worktree whose directory is gone.
+    worktrees = {}
+    for block in git(main, "worktree", "list", "--porcelain").split("\n\n"):
+        fields = {k: v for k, _, v in (line.partition(" ") for line in block.splitlines())}
+        if not os.path.isdir(fields.get("worktree", "")):
+            continue
+        worktree = scan_worktree(fields["worktree"])
+        if "branch" in fields:
+            worktrees[fields["branch"].removeprefix("refs/heads/")] = worktree
+        elif worktree["dirty"] or worktree["ops"]:
+            # A detached worktree has no branch row so it gets a row of its own. git log prints
+            # the commit time and subject of its HEAD.
+            head = git(worktree["path"], "log", "-1", "--format=%ct%x09%s")
+            worktree["ts"], _, worktree["subject"] = head.partition("\t")
+            repo["detached"].append(worktree)
+
+    # stash list --format=%gs prints the subject of each stash.
+    stashes = Counter(branch_of_stash(s) for s in git(main, "stash", "list", "--format=%gs").splitlines())
+
+    # rev-list prints the hash of each unpushed commit on any local branch. A branch whose
+    # tip isn't among them doesn't have any unpushed commits. A repo without remotes doesn't
+    # have anywhere to push to.
+    unpushed = set(git(main, "rev-list", "--branches", "--not", "--remotes").split()) if remotes else set()
+
+    # for-each-ref prints a line per local branch: its name, tip hash, commit time, upstream
+    # branch and tip subject. lstrip=3 turns refs/remotes/origin/<name> into <name>.
+    fmt = "%(refname:lstrip=2)%09%(objectname)%09%(committerdate:unix)%09%(upstream:lstrip=3)%09%(contents:subject)"
+    for line in git(main, "for-each-ref", f"--format={fmt}", "refs/heads").splitlines():
+        name, sha, ts, upstream, subject = line.split("\t", 4)
+        count = git(main, "rev-list", "--count", name, "--not", "--remotes") if sha in unpushed else "0"
+        repo["branches"].append({"name": name, "upstream": upstream, "ts": int(ts), "subject": subject,
+                                 "worktree": worktrees.get(name), "stashes": stashes[name],
+                                 "unpushed": int(count)})
+    return repo
+
+
+def local_reasons(worktree: dict | None, stashes: int, unpushed: int) -> list[str]:
+    reasons = []
+    if worktree and worktree["ops"]:
+        reasons.append(f"{'/'.join(worktree['ops'])} in progress")
+    if worktree and worktree["dirty"]:
+        reasons.append(f"{worktree['dirty']} uncommitted")
+    if stashes:
+        reasons.append(f"{stashes} stash(es)")
+    if unpushed:
+        reasons.append(f"{unpushed} unpushed")
+    return reasons
+
+
+# ---------------------------------------------------------------------------
+# GitHub
+
+
+def open_prs() -> tuple[list[dict], str | None]:
+    """Return your open pull requests, or an error message when GitHub fails."""
+    try:
+        p = subprocess.run(["gh", "api", "graphql", "-f", f"query={PR_QUERY}"],
+                           capture_output=True, text=True, timeout=60)
+        data = json.loads(p.stdout or "{}")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        return [], str(e)
+    if p.returncode or data.get("errors") or not data.get("data"):
+        return [], (p.stderr.strip() or json.dumps(data.get("errors")) or "no data").splitlines()[0]
+    return [n for n in data["data"]["search"]["nodes"] if n], None
+
+
+def pr_reason(pr: dict) -> str:
+    commits = pr["commits"]["nodes"]
+    rollup = commits[0]["commit"]["statusCheckRollup"] if commits else None
+    ci = rollup["state"] if rollup else None
+    if pr["isDraft"]:
+        status = "draft"
+    elif ci in ("FAILURE", "ERROR"):
+        status = "CI failing"
+    elif pr["mergeable"] == "CONFLICTING":
+        status = "conflicts"
+    elif pr["reviewDecision"] == "CHANGES_REQUESTED":
+        status = "changes requested"
+    elif pr["reviewDecision"] == "APPROVED":
+        status = "approved"
+    elif ci in ("PENDING", "EXPECTED"):
+        status = "CI running"
+    else:
+        status = "in review"
+    return f"#{pr['number']} {status}"
+
+
+def pop_pr(by_head: dict, slugs: list[str], names: list[str]) -> dict | None:
+    # A fork's pull request lives in the upstream repo under the fork's branch name.
+    for slug in slugs:
+        for name in names:
+            pr = by_head.pop((slug, name), None)
+            if pr:
+                return pr
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Rows
+
+
+def list_rows() -> None:
+    """Print a status line, then one row per branch.
+
+    Each row is DIR, BRANCH, CHECKED_OUT, PR_URL and the visible text, separated by tabs.
+    DIR is the worktree that has BRANCH checked out, or else the main checkout.
+    """
+    start = time.time()
+    with ThreadPoolExecutor(16) as ex:
+        prs_future = ex.submit(open_prs)
+        repos = list(ex.map(scan_repo, find_main_checkouts()))
+        prs, error = prs_future.result()
+    by_head = {(pr["repository"]["nameWithOwner"], pr["headRefName"]): pr for pr in prs}
+
+    rows = []
+
+    def add(ts, repo_name, dir, branch, checked_out, pr, reasons, title):
+        if pr:
+            reasons.append(pr_reason(pr))
+            ts = max(ts, datetime.fromisoformat(pr["updatedAt"]).timestamp())
+            title = pr["title"]
+        visible = (f"{format_age(ts):>4} {DIM}{repo_name.split('/')[-1][:24]:<24}{RESET} {branch[:40]:<40} "
+                   f"{YELLOW}{', '.join(reasons)}{RESET}  {DIM}{title}{RESET}")
+        rows.append((ts, "\t".join([dir, branch, "1" if checked_out else "0", pr["url"] if pr else "", visible])))
+
+    for repo in repos:
+        for local_branch in repo["branches"]:
+            worktree = local_branch["worktree"]
+            pr = pop_pr(by_head, repo["slugs"], [local_branch["name"], local_branch["upstream"]])
+            reasons = local_reasons(worktree, local_branch["stashes"], local_branch["unpushed"])
+            if reasons or pr:
+                dir = worktree["path"] if worktree else repo["main"]
+                add(local_branch["ts"], repo["name"], dir, local_branch["name"], worktree is not None,
+                    pr, reasons, local_branch["subject"])
+        for worktree in repo["detached"]:
+            add(int(worktree["ts"] or 0), repo["name"], worktree["path"], "", True, None,
+                local_reasons(worktree, 0, 0), f"detached in {short_home(worktree['path'])}: {worktree['subject']}")
+
+    for (slug, branch), pr in by_head.items():
+        main = next((r["main"] for r in repos if slug in r["slugs"]), "")
+        add(0, slug, main, branch, False, pr, ["no local branch"], "")
+
+    rows.sort(key=lambda r: -r[0])
+    status = f"GitHub query failed: {error}" if error else f"{len(prs)} open PRs"
+    # The picker shows only the fifth field onward, so the status line leaves the first four empty.
+    print(f"\t\t\t\t{status} · {len(rows)} rows in {time.time() - start:.0f}s")
+    for _, row in rows:
+        print(row)
+
+
+def preview(dir: str, branch: str, checked_out: str, pr: str) -> None:
+    if pr:
+        print(pr)
+    if not dir:
+        print("No local clone of this repo.")
+        return
+    if checked_out == "1":
+        status = git(dir, "status", "--short").splitlines()
+        print(f"\n{DIM}{short_home(dir)}{RESET}")
+        for line in status[:15]:
+            print(f"  {line}")
+        if len(status) > 15:
+            print(f"  … {len(status) - 15} more")
+    if not branch_exists(dir, branch):
+        return
+    log = git(dir, "log", "-10", "--format=%h %<(12,trunc)%ar %s", f"refs/heads/{branch}", "--not", "--remotes")
+    if log:
+        print(f"\n{DIM}unpushed commits{RESET}")
+        for line in log.splitlines():
+            print(f"  {line}")
+    stashes = [s for s in git(dir, "stash", "list", "--format=%gs%x09%gd %cr").splitlines()
+               if branch_of_stash(s) == branch]
+    if stashes:
+        print(f"\n{DIM}stashes{RESET}")
+        for s in stashes:
+            subject, _, ref = s.partition("\t")
+            print(f"  {ref}: {subject}")
+
+
+# ---------------------------------------------------------------------------
+# Actions
+
+
+def panes_under(dir: str) -> list[tuple[str, str]]:
+    """Return (pane id, command) for each tmux pane whose directory is dir or below it."""
+    out = subprocess.run(["tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{pane_current_path}\t#{pane_current_command}"],
+                         capture_output=True, text=True).stdout
+    panes = []
+    for line in out.splitlines():
+        pane, path, cmd = line.split("\t")
+        if path == dir or path.startswith(dir + "/"):
+            panes.append((pane, cmd))
+    return panes
+
+
+def switch_to(pane: str) -> None:
+    subprocess.run(["tmux", "switch-client", "-t", pane, ";", "select-window", "-t", pane, ";", "select-pane", "-t", pane])
+
+
+def new_window(dir: str, name: str, cmd: str | None, enter: bool) -> None:
+    if not os.environ.get("TMUX"):
+        print(f"cd {shlex.quote(dir)}" + (f" && {cmd}" if cmd else ""))
+        return
+    name = re.sub(r"[^\w.+-]+", "-", name)[-24:]
+    pane = subprocess.run(["tmux", "new-window", "-P", "-F", "#{pane_id}", "-c", dir, "-n", name],
+                          capture_output=True, text=True).stdout.strip()
+    if pane and cmd:
+        subprocess.run(["tmux", "send-keys", "-t", pane, cmd, *(["Enter"] if enter else [])])
+
+
+def go(dir: str, branch: str, checked_out: str, pr: str) -> None:
+    if not dir:
+        subprocess.run(["open", pr])
+    elif checked_out == "1":
+        panes = sorted(panes_under(dir), key=lambda p: p[1] != "claude")
+        if panes:
+            switch_to(panes[0][0])
+        else:
+            new_window(dir, branch or Path(dir).name, None, False)
+    # The main checkout may hold other work, so the command waits for Enter.
+    elif branch_exists(dir, branch):
+        new_window(dir, branch, f"git switch {shlex.quote(branch)}", False)
+    else:
+        new_window(dir, branch, f"gh pr checkout {shlex.quote(pr)}", False)
+
+
+def claude_command(dir: str) -> str:
+    """Return the command for the Claude config that most recently started a session in dir."""
+    project = re.sub(r"[^A-Za-z0-9]", "-", dir)
+
+    def started(config: str) -> float:
+        try:
+            return (CLAUDE_CONFIGS[config] / "projects" / project).stat().st_mtime
+        except OSError:
+            return 0
+
+    return max(CLAUDE_CONFIGS, key=started)
+
+
+def resume(dir: str, branch: str, *_: str) -> None:
+    if not dir:
+        return
+    claude = [pane for pane, cmd in panes_under(dir) if cmd == "claude"]
+    if claude:
+        switch_to(claude[0])
+    else:
+        # The command goes through the shell so the zshrc function and alias apply.
+        new_window(dir, branch or Path(dir).name, f"{claude_command(dir)} --resume", True)
+
+
+def picker() -> None:
+    me = shlex.quote(sys.argv[0])
+    fields = "{1} {2} {3} {4}"
+    binds = [
+        f"start:reload({me} list)",
+        f"ctrl-r:reload({me} list)",
+        f"enter:become({me} go {fields})",
+        f"ctrl-l:become({me} resume {fields})",
+        "ctrl-o:execute-silent([ -n {4} ] && open {4})",
+    ]
+    subprocess.run(["fzf", "--ansi", "--delimiter", "\t", "--with-nth", "5..", "--no-sort",
+                    "--layout", "reverse", "--prompt", "wip> ", "--header-lines", "1",
+                    "--header", "enter go · ^l Claude · ^o open PR · ^r refresh",
+                    "--preview", f"{me} preview {fields}", "--preview-window", "down,50%,wrap",
+                    *[a for b in binds for a in ("--bind", b)]],
+                   input="", text=True)
+
+
+def main(argv: list[str]) -> None:
+    commands = {"list": list_rows, "preview": preview, "go": go, "resume": resume}
+    if not argv:
+        picker()
+    elif argv[0] in commands:
+        commands[argv[0]](*argv[1:])
+    else:
+        print(__doc__)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
