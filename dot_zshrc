@@ -1,17 +1,37 @@
+# Environment {{{
 # MacOS 13.5 is broken
 ulimit -Sn 524288
 # MacOS is a dumpster fire - JVM arg is needed to get JVM to use increased fd limits
 export MAVEN_OPTS='-XX:-MaxFDLimit'
 # Python writes bytecode caches here instead of a __pycache__ next to each script.
 export PYTHONPYCACHEPREFIX="$HOME/.cache/python"
+export EDITOR=nvim
+export VISUAL=nvim
+# don't update auto_update casks
+export HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS=1
+export AWS_REGION=us-east-1
+export PATH="$PATH:$HOME/.local/bin"
+# }}}
 
+# History {{{
+# /etc/zshrc sets HISTFILE and keeps only 1000 entries.
+HISTSIZE=100000
+SAVEHIST=100000
+setopt extended_history       # save a timestamp and duration with each command
+setopt share_history          # every shell writes and reads the history file after each command
+setopt hist_ignore_all_dups   # a repeated command replaces its older entry
+setopt hist_ignore_space      # a command typed with a leading space is not saved
+setopt hist_reduce_blanks
+setopt hist_verify            # !! and friends expand into the line, Enter runs it
+# }}}
+
+# Tools {{{
 # The file can be created using fzf --zsh > ~/.fzf.zsh
 [ -f ~/.fzf.zsh ] && source ~/.fzf.zsh
 
 # Only load Liquidprompt in interactive shells, not from a script or from scp
 [[ $- = *i* ]] && source ~/.liquidprompt/liquidprompt
 
-#THIS MUST BE AT THE END OF THE FILE FOR SDKMAN TO WORK!!!
 export SDKMAN_DIR="$HOME/.sdkman"
 [[ -s "$HOME/.sdkman/bin/sdkman-init.sh" ]] && source "$HOME/.sdkman/bin/sdkman-init.sh"
 
@@ -19,24 +39,19 @@ export SDKMAN_DIR="$HOME/.sdkman"
 export PATH="$HOME/.jenv/bin:$PATH"
 eval "$(jenv init -)"
 
-
-# The next line updates PATH for the Google Cloud SDK.
+# Google Cloud SDK: PATH and completion
 if [ -f '/opt/homebrew/share/google-cloud-sdk/path.zsh.inc' ]; then . '/opt/homebrew/share/google-cloud-sdk/path.zsh.inc'; fi
-
-# The next line enables shell command completion for gcloud.
 if [ -f '/opt/homebrew/share/google-cloud-sdk/completion.zsh.inc' ]; then . '/opt/homebrew/share/google-cloud-sdk/completion.zsh.inc'; fi
+# }}}
 
-export PATH="$PATH:$HOME/.local/bin"
-
-[ -f "$HOME/.zshrc.local" ] && source "$HOME/.zshrc.local"
-export AWS_REGION=us-east-1
-
+# Claude {{{
 claude() {
   sync-claude-theme
   command claude "$@"
 }
 
 alias claude-personal='sync-claude-theme && CLAUDE_CONFIG_DIR=$HOME/.claude-personal command claude "/color red"'
+# }}}
 
 # LiteLLM gateway {{{
 # Keys come from the Keychain and are set only for the wrapped process.
@@ -56,5 +71,8 @@ opencode() {
   LITELLM_API_KEY="$key" command opencode "$@"
 }
 # }}}
-# don't update auto_update casks
-export HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS=1
+
+# Untracked machine-specific settings, such as AWS_PROFILE. Last so it can override the above.
+[ -f "$HOME/.zshrc.local" ] && source "$HOME/.zshrc.local"
+
+# vim: fdm=marker
