@@ -3,3 +3,6 @@ README.md
 LICENSE.md
 SYNC.md
 NOTES-dotfiles-design.md
+
+# Python bytecode. Covers a __pycache__ that Python writes next to a script.
+**/__pycache__

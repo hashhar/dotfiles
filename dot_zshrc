@@ -2,6 +2,8 @@
 ulimit -Sn 524288
 # MacOS is a dumpster fire - JVM arg is needed to get JVM to use increased fd limits
 export MAVEN_OPTS='-XX:-MaxFDLimit'
+# Python writes bytecode caches here instead of a __pycache__ next to each script.
+export PYTHONPYCACHEPREFIX="$HOME/.cache/python"
 
 # The file can be created using fzf --zsh > ~/.fzf.zsh
 [ -f ~/.fzf.zsh ] && source ~/.fzf.zsh
