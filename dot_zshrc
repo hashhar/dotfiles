@@ -37,5 +37,24 @@ claude() {
 }
 
 alias claude-personal='sync-claude-theme && CLAUDE_CONFIG_DIR=$HOME/.claude-personal command claude "/color red"'
+
+# LiteLLM gateway {{{
+# Keys come from the Keychain and are set only for the wrapped process.
+_litellm_key() {
+  security find-generic-password -s "litellm-$1" -w 2>/dev/null \
+    || { echo "no 'litellm-$1' key in Keychain" >&2; return 1; }
+}
+claude-litellm() {
+  CLAUDE_CONFIG_DIR="$HOME/.claude-litellm" ANTHROPIC_MODEL=claude-opus-5-5 command claude "$@"
+}
+codex() {
+  local key; key="$(_litellm_key codex)" || return 1
+  LITELLM_API_KEY="$key" command codex "$@"
+}
+opencode() {
+  local key; key="$(_litellm_key opencode)" || return 1
+  LITELLM_API_KEY="$key" command opencode "$@"
+}
+# }}}
 # don't update auto_update casks
 export HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS=1
