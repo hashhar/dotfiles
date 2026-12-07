@@ -90,7 +90,7 @@ HOOKS='{
 }'
 
 STATUS_LINE='{"type": "command", "command": "~/.claude/statusline.sh"}'
-ATTRIBUTION='{"commit": "", "pr": ""}'
+ATTRIBUTION='{"commit": "", "pr": "", "sessionUrl": false}'
 
 echo "$CURRENT" | jq \
   --argjson cleanupPeriodDays 180 \
