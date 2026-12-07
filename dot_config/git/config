@@ -55,6 +55,9 @@
 	coverLetter = auto
 [grep]
 	lineNumber = true
+[help]
+	# Offer to run the command a typo most likely meant.
+	autocorrect = prompt
 [mailinfo]
 	scissors = true
 [merge]
