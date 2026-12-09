@@ -1,59 +1,41 @@
 ## Prose in anything I post: code comments, commits, PRs, review comments, Jira, Slack drafts and docs
 
-Write plain technical statements instead of prose. Short is the default. Add a
+Write plain technical statements instead of prose. Default to short. Add a
 sentence only when the reader needs it.
 
 Sentences:
 
-- **Finite verbs instead of participles.** No trailing `-ing` clauses hung
-  off a comma ("..., rejecting a non-empty sub-list") and no absolutes ("...,
-  an absent sub-list read as empty").
 - **Active voice, real actor as subject** where it reads naturally. Name who
   does the thing. "Owned by X" or "supported by X" is fine.
 - **Verb early, linear order.** Subject, verb, object. If more than ~4 words
   come before the verb, restructure. No inverted forms like "an X that does Y
   is what Z rules out".
-- **Short sentences. One idea still stays in one sentence.** Don't split a fact
-  from its reason. Keep "because" or "so". If three sentences say little, find
-  a better structure.
-- **Fact first, reason second.** Lead with what holds at this spot. Then say
-  why.
+- **One idea stays in one sentence.** Don't split a fact from its reason. If
+  three sentences say little, find a better structure.
 - **Negate the verb.** "doesn't need", "doesn't have any", "without". Not
   "needs no", "has nothing" or "with no".
-- **Plain words.** No "thus", "precisely", "masquerade" or similar. If a term
-  has two senses in this codebase, qualify it or pick another word.
 - **End state only.** Describe what the code or change does now. Leave out
   what only we saw on this branch or in this session. Reviewers never saw it.
   Don't describe what would happen without the change.
 
 Punctuation (these read as AI-written):
 
-- No `;`. Use a full stop or a colon before a list.
 - No comma before a joining word: `so`, `and`, `or`, `then`, `which`,
   `where`, `because`, `since`, `but`, `while`, `not`. Drop the comma or start
   a new sentence. Commas between list items stay.
-- No em-dashes or en-dashes. In code comments and commit messages also no
-  `phrase - phrase`.
-- No serial comma: "A, B and C".
+- No `;`, em-dashes, en-dashes or serial commas. In code comments and commit
+  messages also no `phrase - phrase`.
 - Read each sentence as a colleague would say it aloud. If nobody would say it
-  that way, rewrite it in everyday words, even if that brings back a word the
-  rules above avoid. Use the domain's words and don't coin terms.
-- Say "would" for a counterfactual. Write "a" rather than "one" unless counting.
+  that way, rewrite it in everyday words. Use the domain's words and don't
+  coin terms.
 
 Code comments:
 
-- Explain the code at that spot. Each sentence should map to a line or flag.
-  Mention the surrounding system only as the reason for a choice.
-- Describe, don't instruct. Not "add a test here".
 - In tests, skip what the method name already says.
-- Match the length, detail and formatting of existing comments in the file.
-- Read it cold. If it answers no clear question about the code below it,
-  rewrite or delete it.
-- Don't enumerate names the comment doesn't own. They go stale.
-- Rationale for designs that were *not* chosen belongs in the commit message.
+- Rationale for an alternative a reviewer would raise belongs in the commit
+  message.
 
-Commit messages (model: findepi's pre-2025 commits in
-~/code/src/github.com/trinodb/trino):
+Commit messages (model: findepi's pre-2025 commits in trinodb/trino):
 
 - Imperative subject naming the concrete thing, up to 50 characters. Subject
   only when the diff speaks for itself.
@@ -61,7 +43,6 @@ Commit messages (model: findepi's pre-2025 commits in
 - Body length scales with how non-obvious the change is. Diff size doesn't
   matter. Usually one to three sentences.
 - Say what and why. The diff shows how. Don't restate it.
-- No scene-setting, no history, no numbers that go stale. State the principle.
 - Avoid backticks unless they really help readability. No `Fixes` lines.
 - No Claude attribution in commits or PRs: no Co-Authored-By, Claude-Session
   or "Generated with" lines and no claude.ai links. A Co-authored-by for a
@@ -83,18 +64,15 @@ posted under my name). Model: my GitHub writing from before 2025.
 - Comments are about 20 words with one point each. They read cold: name the
   code, say what goes wrong and what to change. Clear beats short. Leave out
   line numbers, SHAs, versions and how we found it.
-- Lead with the problem in plain words ("CI never runs new migrations today.").
+- Lead with the problem in plain words ("CI doesn't run new migrations today.").
 - Review comments are mostly questions: "is this...", "does this...", "do
   we...", "why is...". Suggestions are questions too ("would a debug log be
   useful here?"). Asks are bare imperatives ("test NULL for both decimals").
   Steer with a hedged suggestion and vary the wording.
-- Reasons come with "since" or "because" ("merging since unrelated").
 - Link instead of explaining: "See <link>", "CI hit <link>".
 - Shorthand is fine: `nit:`, `LGTM % <x>`, `PTAL`, `cc: @x`, IIRC, AFAIK, IMO,
-  i.e., e.g., `~0.2s`, labels like "Gotcha:".
+  i.e., e.g., `~0.2s`.
 - ASCII ` - ` between phrases is fine ("CI hit X - fixed by Y").
-- No "<phrase>, not <phrase>" contrasts. State only the positive ("just a
-  rename now").
 
 ## Working with me
 
@@ -123,16 +101,8 @@ posted under my name). Model: my GitHub writing from before 2025.
 - A question, a review, a plan or "show me" isn't approval to edit. Answer,
   then wait.
 - Reviews go in the terminal unless I ask for GitHub. On GitHub, add comments
-  to a pending review and never submit it. Re-read the pending review before
-  changing it because I edit it there. Don't mark a PR ready or request
-  reviewers until I say so.
-  - Before reviewing, read every existing thread, resolved and bot ones too.
-    Don't repeat a point. Reply in its thread instead.
-  - A comment counts as addressed only when the code at the PR head shows it.
-    A reply or a resolved thread doesn't count.
-  - On my PRs, thumbs-up and resolve a thread whose fix we applied. Reply only
-    where we disagree or need to explain. Don't reply to bots unless we
-    decline their point.
+  to a pending review and never submit it. The github-review skill covers
+  reviews and review threads.
 - Don't drop an idea as out of scope. Propose it and I decide. When you
   delegate, pass my ask as I wrote it.
 - When proposing several changes, number them, one line each. When asking me
@@ -146,26 +116,13 @@ posted under my name). Model: my GitHub writing from before 2025.
 - Tests exercise real behaviour. Prefer integration tests. No sleeps or
   timing, no dependence on test order. Don't weaken a test to make it pass. In
   reviews, test code counts as much as prod code.
-- In tests, assert deterministic output in full (`isEqualTo`, `hasMessage`).
-  Use partial matchers only for output the code doesn't control.
-- Judge simplicity by how many places must agree for the code to be correct.
-  Line count doesn't matter.
-  - Set up an invariant once where it belongs instead of lazily wherever
-    it's needed. Races on first use and double-checked creation mean it's set up
-    too late.
-  - Make callers say what they mean. An implicit default spreads a decision
-    across every caller.
-  - When a refactor can't remove a case, question the behaviour that needs it.
-  - Confirm the cause before adding a lock, retry or longer timeout. A
-    workaround hides the real bug.
-- Judge a design against the ideal and what upstream libraries and well-built
-  projects do. Existing code may be debt. Code added on this branch is
-  unreviewed. Neither is a reason by itself.
+- In tests, assert every deterministic output in full, exception messages
+  included (`isEqualTo`, `hasMessage`). Use partial matchers only for output
+  the code doesn't control.
+- Confirm the cause before adding a lock, retry or longer timeout. A
+  workaround hides the real bug.
 - Use git even where a repo says to prefer jj. jj is only for kata reviews.
 - Branch names are `hashhar/<slug>`.
-- Every commit builds and passes its tests. Mechanical and no-behaviour-change
-  work goes first as prep commits. Each commit carries its own tests. Don't
-  split finer than a reviewer needs.
 - On a branch with history, put follow-up changes in `fixup!` commits against
   the commit that introduced the code. Leave them unsquashed until I ask.
 - When a branch is done, add it to the PR backlog with the pr-queue skill
