@@ -53,7 +53,7 @@ PR descriptions:
 - For a single-commit PR the commit body is the description. Otherwise
   complement the commits. Don't repeat them or walk through the diff.
 - Fill in the repo's PR template. Leave out test results and what passed
-  locally.
+  locally. State facts. Don't offer or ask anything.
 - Write them in my voice (below). No bold, no extra sections such as related
   PRs or suggested reviewers. No hard-wrapped lines.
 
