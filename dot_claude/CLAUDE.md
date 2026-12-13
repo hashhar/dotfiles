@@ -105,6 +105,8 @@ posted under my name). Model: my GitHub writing from before 2025.
   reviews and review threads.
 - Don't drop an idea as out of scope. Propose it and I decide. When you
   delegate, pass my ask as I wrote it.
+- When I push back on a design, start again from my ask and the patterns I
+  point at. Don't reshape what's already built to fit it.
 - When proposing several changes, number them, one line each. When asking me
   to approve a draft, put the whole draft in that message.
 - When I ask to start another session for some work, follow-ups in the same
